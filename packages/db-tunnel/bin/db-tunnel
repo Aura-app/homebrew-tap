@@ -66,7 +66,7 @@ Environment:
                      Override the DBeaver executable used by --dbeaver.
   DB_TUNNEL_KEEPALIVE_SECONDS
                      How often to check the open tunnel, which also stops it
-                     closing when idle (default 300; 0 turns it off).
+                     closing when idle (default 60; 0 turns it off).
 EOF
 }
 
@@ -409,11 +409,11 @@ EOF
 }
 
 start_keepalive() {
-  local interval="${DB_TUNNEL_KEEPALIVE_SECONDS:-300}"
+  local interval="${DB_TUNNEL_KEEPALIVE_SECONDS:-60}"
 
   if [[ ! "$interval" =~ ^[0-9]+$ ]]; then
     echo "Ignoring invalid DB_TUNNEL_KEEPALIVE_SECONDS: $interval" >&2
-    interval=300
+    interval=60
   fi
   if (( interval == 0 )); then
     return

@@ -84,7 +84,7 @@ differently.
 
 **Staying open:** Session Manager closes a tunnel after 20 minutes without
 traffic. While `db-tunnel open` runs, it sends a tiny check through the tunnel
-every 5 minutes. The check is Postgres's SSL request, which needs no login. This
+every minute. The check is Postgres's SSL request, which needs no login. This
 keeps the tunnel open while you are not using it. If the database stops
 answering, for example because the network dropped or the computer slept, the
 terminal prints a timestamped warning, and prints another message when it
