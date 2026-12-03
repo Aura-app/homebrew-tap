@@ -73,6 +73,10 @@ Studio.
 
 ## If something goes wrong
 
-Run `db-tunnel doctor`, then log a support ticket at [LINK TBC] with its output
+Run `db-tunnel doctor production`. It tests every step from your Mac to the
+database, and says what to do about anything that fails. If it says `psql` is
+not found, run `brew install libpq` and try again.
+
+If that does not solve it, log a support ticket at [LINK TBC] with its output
 (a screenshot is fine) and the error message you saw. Do not include your
 Secret Access Key.

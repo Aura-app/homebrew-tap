@@ -35,6 +35,20 @@ admin grants it with `db-access`, below).
    Every line should show ✔. If something fails, include this output in a
    support ticket.
 
+   To test all the way to the database, name an environment:
+
+   ```sh
+   db-tunnel doctor dev        # or staging, production
+   ```
+
+   This opens each of its tunnels (`dev` and `dev-writer`) on a spare local
+   port, so it works alongside a tunnel you already have open. For each it
+   checks that the database answers, signs in as your database role and runs
+   a query. On the writer it also creates a temporary table, inserts a row
+   and rolls the transaction back, so nothing is changed. Name one tunnel
+   (`db-tunnel doctor dev-writer`) to test only that one. This needs `psql`
+   (`brew install libpq`, or `sudo apt install postgresql-client` on WSL).
+
 Non-developers using Valentina Studio can follow the one-page
 [cheat sheet](docs/cheat-sheet-valentina.md) instead. On Windows, see
 [Appendix: Windows (WSL)](#appendix-windows-wsl).

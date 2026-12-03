@@ -28,6 +28,7 @@ CONFIG_FILE="${DB_TUNNELS_CONFIG:-$DEFAULT_CONFIG_FILE}"
 TUNNEL_PID=""
 KEEPALIVE_PID=""
 DBEAVER_TEMP_DIR=""
+DOCTOR_TEMP_DIR=""
 DBEAVER_LAUNCH_MODE=""
 DBEAVER_LAUNCH_TARGET=""
 DB_AUTH_TOKEN_EXECUTABLE=""
@@ -39,14 +40,17 @@ Usage:
   db-tunnel list
   db-tunnel open <name> [--local-port PORT] [--dbeaver] [--db-user USER]
   db-tunnel valentina <name>
-  db-tunnel doctor
+  db-tunnel doctor [environment]
 
 Commands:
   list        Show the available database tunnels.
   open        Open a tunnel and keep it open until Ctrl-C.
   valentina   One-time setup of a Valentina Studio connection for a tunnel.
   doctor      Check this computer's setup; paste the output into a support
-              ticket if something does not work.
+              ticket if something does not work. Name an environment (dev,
+              staging, production) to also open its tunnels, log in, run a
+              query and, on the writer, test a write that is rolled back.
+              Name a single tunnel (e.g. dev-writer) to test only that one.
 
 Examples:
   db-tunnel list
@@ -54,6 +58,7 @@ Examples:
   db-tunnel open dev-writer --local-port 15440
   db-tunnel open staging --dbeaver
   db-tunnel valentina production
+  db-tunnel doctor staging
 
 Your database user is your AWS IAM user name in lowercase. Set PGUSER (or
 pass --db-user) only if yours is named differently.
@@ -426,6 +431,18 @@ start_keepalive() {
   set +m
 }
 
+stop_tunnel_process() {
+  if [[ -n "$TUNNEL_PID" ]]; then
+    if kill -0 -- "-$TUNNEL_PID" >/dev/null 2>&1; then
+      kill -TERM -- "-$TUNNEL_PID" >/dev/null 2>&1 || true
+    elif kill -0 "$TUNNEL_PID" >/dev/null 2>&1; then
+      kill -TERM "$TUNNEL_PID" >/dev/null 2>&1 || true
+    fi
+    wait "$TUNNEL_PID" >/dev/null 2>&1 || true
+  fi
+  TUNNEL_PID=""
+}
+
 cleanup_tunnel_session() {
   local status=$?
 
@@ -438,15 +455,12 @@ cleanup_tunnel_session() {
   fi
   KEEPALIVE_PID=""
 
-  if [[ -n "$TUNNEL_PID" ]]; then
-    if kill -0 -- "-$TUNNEL_PID" >/dev/null 2>&1; then
-      kill -TERM -- "-$TUNNEL_PID" >/dev/null 2>&1 || true
-    elif kill -0 "$TUNNEL_PID" >/dev/null 2>&1; then
-      kill -TERM "$TUNNEL_PID" >/dev/null 2>&1 || true
-    fi
-    wait "$TUNNEL_PID" >/dev/null 2>&1 || true
+  stop_tunnel_process
+
+  if [[ -n "$DOCTOR_TEMP_DIR" ]]; then
+    rm -rf -- "$DOCTOR_TEMP_DIR"
   fi
-  TUNNEL_PID=""
+  DOCTOR_TEMP_DIR=""
 
   if [[ -n "$DBEAVER_TEMP_DIR" ]]; then
     rm -f -- \
@@ -842,8 +856,247 @@ Each time you want to use it:
 EOF
 }
 
+# psql from PATH, else Homebrew's keg-only libpq.
+find_psql() {
+  local candidate prefix=""
+
+  if command -v psql 2>/dev/null; then
+    return
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    prefix="$(brew --prefix 2>/dev/null || true)"
+  fi
+  for candidate in \
+    ${prefix:+"$prefix/opt/libpq/bin/psql"} \
+    /opt/homebrew/opt/libpq/bin/psql \
+    /usr/local/opt/libpq/bin/psql
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+  return 1
+}
+
+# An environment (dev) means its tunnels (dev, dev-writer); a tunnel name means just that one.
+doctor_tunnels_for() {
+  jq -r --arg name "$1" '
+    .tunnels | keys[] | select(. == $name or . == ($name + "-writer"))
+  ' "$CONFIG_FILE"
+}
+
+# The tunnel's own port may already be taken by 'db-tunnel open', so test on a free one.
+doctor_free_port() {
+  local port
+
+  for port in $(seq 25432 25531); do
+    if ! port_is_open "$port"; then
+      printf '%s\n' "$port"
+      return
+    fi
+  done
+  return 1
+}
+
+# Runs SQL from stdin through the doctor's tunnel. Output is unaligned, tuples only.
+doctor_psql() {
+  local port="$1" database="$2" db_user="$3" token="$4"
+
+  PGPASSWORD="$token" PGCONNECT_TIMEOUT=20 PGAPPNAME="db-tunnel doctor" \
+    "$DOCTOR_PSQL" -X -q -A -t -v ON_ERROR_STOP=1 \
+    "host=127.0.0.1 port=$port dbname=$database user=$db_user sslmode=require"
+}
+
+# The first "ERROR:"/"FATAL:"-style line of psql's output, else its first line.
+first_error_line() {
+  local line
+
+  line="$(grep -m 1 -E '(ERROR|FATAL|error):' <<<"$1" || true)"
+  [[ -n "$line" ]] || line="$(head -n 1 <<<"$1")"
+  sed -E 's/^psql:([^ ]*:)? (error: )?//' <<<"$line"
+}
+
+login_hint() {
+  local db_user="$1" message="$2"
+
+  case "$message" in
+    *"PAM authentication failed"*|*"password authentication failed"*|*"IAM authentication failed"*)
+      echo "the database did not accept your sign-in as '$db_user'; check that this role exists and has database access (ask for it to be granted), or set PGUSER if your role has a different name"
+      ;;
+    *"does not exist"*)
+      echo "check that role '$db_user' has been created in this environment; ask for database access if not"
+      ;;
+    *"timeout"*|*"timed out"*|*"closed the connection"*)
+      echo "the database did not respond in time; try again, and log a support ticket if it keeps happening"
+      ;;
+    *)
+      echo "log a support ticket and include this output"
+      ;;
+  esac
+}
+
+write_hint() {
+  case "$1" in
+    *"read-only transaction"*|*"read-only"*)
+      echo "this connection is read-only, so this tunnel is not reaching the writer; log a support ticket"
+      ;;
+    *"permission denied"*)
+      echo "your role is not allowed to create temporary tables here; ask for write access"
+      ;;
+    *)
+      echo "log a support ticket and include this output"
+      ;;
+  esac
+}
+
+# Opens one tunnel on a spare port and tests it end to end: Session Manager,
+# the database's answer, an IAM token, a login and query, and, for writer
+# tunnels, a write in a transaction that is rolled back.
+doctor_test_tunnel() {
+  local tunnel_name="$1" db_user="$2"
+  local profile region target host remote_port database port log_file
+  local token output message expect_write="false"
+
+  profile="$(tunnel_field "$tunnel_name" profile)"
+  region="$(tunnel_field "$tunnel_name" region)"
+  target="$(tunnel_field "$tunnel_name" target)"
+  host="$(tunnel_field "$tunnel_name" host)"
+  remote_port="$(tunnel_field "$tunnel_name" remotePort)"
+  database="$(tunnel_field "$tunnel_name" database)"
+  [[ "$tunnel_name" == *-writer ]] && expect_write="true"
+
+  echo
+  echo "  $tunnel_name ($database via $host)"
+
+  if ! port="$(doctor_free_port)"; then
+    check fail "no free local port between 25432 and 25531 to test on" "close other tunnels and try again"
+    return
+  fi
+
+  log_file="$DOCTOR_TEMP_DIR/$tunnel_name.log"
+  start_background_tunnel_session \
+    "$profile" "$region" "$target" "$host" "$remote_port" "$port" >"$log_file" 2>&1
+
+  if ! wait_for_tunnel "$port" 2>/dev/null; then
+    stop_tunnel_process
+    message="$(grep -v -e '^$' -e '^Starting session' "$log_file" | tail -n 1)"
+    check fail "tunnel did not open${message:+: $message}" \
+      "check you can use Session Manager (ssm:StartSession) on $target; log a support ticket if you should have access"
+    return
+  fi
+  check ok "tunnel opened (Session Manager to $target)"
+
+  if probe_tunnel "$port"; then
+    check ok "database answered through the tunnel"
+  else
+    stop_tunnel_process
+    check fail "database did not answer through the tunnel" \
+      "the tunnel host cannot reach $host:$remote_port; log a support ticket"
+    return
+  fi
+
+  if ! token="$("$DB_AUTH_TOKEN_EXECUTABLE" "$tunnel_name" --db-user "$db_user" 2>"$DOCTOR_TEMP_DIR/token.err")"; then
+    stop_tunnel_process
+    check fail "could not create a database sign-in token: $(grep -m 1 -v '^$' "$DOCTOR_TEMP_DIR/token.err")" \
+      "check your AWS permissions for rds-db:connect; log a support ticket"
+    return
+  fi
+  check ok "created a database sign-in token"
+
+  if output="$(doctor_psql "$port" "$database" "$db_user" "$token" 2>&1 <<'SQL'
+SELECT current_user || ' on ' || current_database() || ', ' ||
+       split_part(version(), ' ', 1) || ' ' || current_setting('server_version') ||
+       CASE WHEN current_setting('transaction_read_only') = 'on' THEN ', read-only' ELSE ', read-write' END;
+SQL
+  )"; then
+    check ok "logged in and ran a query ($output)"
+  else
+    stop_tunnel_process
+    message="$(first_error_line "$output")"
+    check fail "could not log in as $db_user: $message" "$(login_hint "$db_user" "$message")"
+    return
+  fi
+
+  if [[ "$expect_write" == "true" ]]; then
+    if output="$(doctor_psql "$port" "$database" "$db_user" "$token" 2>&1 <<'SQL'
+BEGIN;
+CREATE TEMPORARY TABLE db_tunnel_doctor (id integer) ON COMMIT DROP;
+INSERT INTO db_tunnel_doctor VALUES (1);
+SELECT count(*) FROM db_tunnel_doctor;
+ROLLBACK;
+SQL
+    )" && [[ "$output" == "1" ]]; then
+      check ok "wrote to a temporary table and rolled it back"
+    else
+      message="$(first_error_line "$output")"
+      check fail "could not write: ${message:-unexpected result}" "$(write_hint "$message")"
+    fi
+  fi
+
+  stop_tunnel_process
+}
+
+doctor_connections() {
+  local target_name="$1" db_user="$2"
+  local tunnel_name
+  local -a tunnels=()
+
+  while IFS= read -r tunnel_name; do
+    [[ -n "$tunnel_name" ]] && tunnels+=("$tunnel_name")
+  done < <(doctor_tunnels_for "$target_name")
+
+  if ! DOCTOR_PSQL="$(find_psql)"; then
+    check fail "psql not found (needed to test logging in)" "$PSQL_HINT"
+    return
+  fi
+  check ok "psql installed ($DOCTOR_PSQL)"
+
+  if ! resolve_db_auth_token_executable 2>/dev/null; then
+    check fail "db-auth-token not found" "$CONFIG_HINT"
+    return
+  fi
+
+  DOCTOR_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/db-tunnel-doctor.XXXXXX")"
+  trap cleanup_tunnel_session EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  for tunnel_name in "${tunnels[@]}"; do
+    doctor_test_tunnel "$tunnel_name" "$db_user"
+  done
+
+  cleanup_tunnel_session || true
+}
+
 doctor() {
-  local problems=0 profile identity db_user
+  local problems=0 profile identity db_user target_name="" db_user_known="false"
+
+  case "${1:-}" in
+    -h|--help)
+      usage
+      return
+      ;;
+    -*)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      return 1
+      ;;
+  esac
+  if [[ $# -gt 1 ]]; then
+    echo "Usage: db-tunnel doctor [environment]" >&2
+    return 1
+  fi
+  if [[ $# -eq 1 ]]; then
+    target_name="$1"
+    check_config
+    if [[ -z "$(doctor_tunnels_for "$target_name")" ]]; then
+      echo "Unknown environment or tunnel: $target_name" >&2
+      echo >&2
+      list_tunnels >&2
+      return 1
+    fi
+  fi
 
   check() {
     if [[ "$1" == "ok" ]]; then
@@ -862,12 +1115,15 @@ doctor() {
   echo "  config:     $CONFIG_FILE"
   echo
 
-  local plugin_hint="brew install --cask session-manager-plugin" config_hint="brew reinstall db-tunnel"
+  local plugin_hint="brew install --cask session-manager-plugin"
+  CONFIG_HINT="brew reinstall db-tunnel"
+  PSQL_HINT="brew install libpq"
   if [[ "$(uname -s)" == "Darwin" ]]; then
     if command -v brew >/dev/null 2>&1; then check ok "Homebrew installed"; else check fail "Homebrew not found" "install it from https://brew.sh"; fi
   else
     plugin_hint="see the Windows (WSL) appendix in the homebrew-tap README"
-    config_hint="git pull in your homebrew-tap clone"
+    CONFIG_HINT="git pull in your homebrew-tap clone"
+    PSQL_HINT="sudo apt install postgresql-client"
   fi
   check ok "AWS CLI installed ($(aws --version 2>&1 | cut -d' ' -f1))"
   if command -v session-manager-plugin >/dev/null 2>&1; then
@@ -875,13 +1131,14 @@ doctor() {
   else
     check fail "Session Manager plugin not found" "$plugin_hint"
   fi
-  if [[ -f "$CONFIG_FILE" ]]; then check ok "tunnel list found"; else check fail "tunnel list missing: $CONFIG_FILE" "$config_hint"; fi
+  if [[ -f "$CONFIG_FILE" ]]; then check ok "tunnel list found"; else check fail "tunnel list missing: $CONFIG_FILE" "$CONFIG_HINT"; fi
 
   profile="$(jq -r '[.tunnels[].profile] | unique | .[0]' "$CONFIG_FILE" 2>/dev/null || echo default)"
   if identity="$(aws sts get-caller-identity --profile "$profile" --query Arn --output text 2>/dev/null)"; then
     check ok "signed in to AWS as ${identity##*/} (profile $profile)"
     if db_user="$(db_user_for_tunnel "$(jq -r '.tunnels | keys[0]' "$CONFIG_FILE")" 2>/dev/null)"; then
       check ok "database user: $db_user"
+      db_user_known="true"
     else
       check fail "could not work out your database user" "set PGUSER to your database user"
     fi
@@ -889,10 +1146,26 @@ doctor() {
     check fail "not signed in to AWS (profile $profile)" "run: aws configure"
   fi
 
+  if [[ -n "$target_name" ]]; then
+    echo
+    if (( problems == 0 )) && [[ "$db_user_known" == "true" ]]; then
+      echo "Testing $target_name (this opens real tunnels, so it takes a few seconds each):"
+      doctor_connections "$target_name" "$db_user"
+    else
+      echo "Skipped testing $target_name until the problems above are fixed."
+    fi
+  fi
+
   echo
   if (( problems == 0 )); then
-    echo "Everything on this computer looks fine. If you still cannot connect, log a"
-    echo "support ticket and include this output and the error you see."
+    if [[ -n "$target_name" ]]; then
+      echo "Everything works, all the way to the database. If a database tool still"
+      echo "cannot connect, log a support ticket and include this output and the error."
+    else
+      echo "Everything on this computer looks fine. To also test connecting, run"
+      echo "'db-tunnel doctor dev' (or staging, production). If you still cannot"
+      echo "connect, log a support ticket and include this output and the error you see."
+    fi
   else
     echo "$problems problem(s) found. Fix them as suggested above, or log a support"
     echo "ticket and include this output."
@@ -926,7 +1199,7 @@ main() {
       ;;
 
     doctor)
-      doctor
+      doctor "$@"
       ;;
 
     -h|--help|help)
