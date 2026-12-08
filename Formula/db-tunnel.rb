@@ -1,10 +1,10 @@
 class DbTunnel < Formula
   desc "Aura database tunnel helper"
   homepage "https://github.com/aura-app/homebrew-tap"
-  version "0.4.2"
+  version "0.5.0"
 
-  url "https://github.com/aura-app/homebrew-tap/releases/download/db-tunnel-v0.4.2/db-tunnel-v0.4.2.tar.gz"
-  sha256 "09ee0aeaa80f062ecb084ee6c43fc2dc9c3798d93678e8f97428430c74120898"
+  url "https://github.com/aura-app/homebrew-tap/releases/download/db-tunnel-v0.5.0/db-tunnel-v0.5.0.tar.gz"
+  sha256 "2b3fd5b2e717a92a5efbe2b5da2c3282424f1b8947d080e0944dfa0571581d77"
 
   depends_on "awscli"
   depends_on "jq"
