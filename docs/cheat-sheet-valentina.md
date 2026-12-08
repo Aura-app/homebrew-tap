@@ -8,9 +8,8 @@ install apps.
 ## Before you start
 
 **Log a support ticket** at [LINK TBC] asking for *database access through
-db-tunnel*. You will get back an **AWS access key**, which is two codes (an
-"Access Key ID" and a "Secret Access Key"). Treat it like a password: never put
-it in Slack, email or a ticket.
+db-tunnel*. You will get back an **AWS account ID, user name and password**. Treat the
+password like any other: never put it in Slack, email or a ticket.
 
 ## One-time setup
 
@@ -34,14 +33,18 @@ brew install --cask session-manager-plugin
 brew install aura-app/tap/db-tunnel
 ```
 
-**3. Sign in to AWS** with the access key from your ticket.
+**3. Sign in to AWS** with the details from your ticket.
 
 ```sh
-aws configure
+aws login
 ```
 
-Paste the Access Key ID and the Secret Access Key when asked, type `eu-west-1`
-for the region, and press Enter for the last question.
+If it asks for a region, type `eu-west-1` and press Enter. Your browser opens:
+choose **IAM user**, enter the account ID, user name and password, and allow
+the request. Then go back to Terminal.
+
+The sign-in expires after a while. When it does, `db-tunnel open` opens your
+browser to sign in again.
 
 **4. Check everything is ready.** Every line should have a ✔.
 
@@ -79,4 +82,4 @@ not found, run `brew install libpq` and try again.
 
 If that does not solve it, log a support ticket at [LINK TBC] with its output
 (a screenshot is fine) and the error message you saw. Do not include your
-Secret Access Key.
+password.

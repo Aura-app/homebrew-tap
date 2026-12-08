@@ -151,6 +151,15 @@ uses_sso() {
   [[ -n "$(aws configure get sso_start_url --profile "$1" 2>/dev/null)$(aws configure get sso_session --profile "$1" 2>/dev/null)" ]]
 }
 
+# Set in a profile by 'aws login' (sign-in with the AWS console password).
+uses_aws_login() {
+  [[ -n "$(aws configure get login_session --profile "$1" 2>/dev/null)" ]]
+}
+
+aws_login_command() {
+  if [[ "$1" == "default" ]]; then echo "aws login"; else echo "aws login --profile $1"; fi
+}
+
 ensure_aws_login() {
   local profile="$1"
 
@@ -165,8 +174,14 @@ ensure_aws_login() {
     return
   fi
 
-  echo "AWS sign-in is not set up on this computer, or your access key is no longer valid." >&2
-  echo "Run 'aws configure' and enter the access key you were given (region: eu-west-1)." >&2
+  if uses_aws_login "$profile"; then
+    echo "Your AWS sign-in has expired. Signing in again in your browser..." >&2
+    aws login --profile "$profile" >&2 && return
+    exit 1
+  fi
+
+  echo "You are not signed in to AWS on this computer." >&2
+  echo "Run '$(aws_login_command "$profile")' and sign in with your AWS console user name and password (region: eu-west-1)." >&2
   exit 1
 }
 
@@ -1143,7 +1158,7 @@ doctor() {
       check fail "could not work out your database user" "set PGUSER to your database user"
     fi
   else
-    check fail "not signed in to AWS (profile $profile)" "run: aws configure"
+    check fail "not signed in to AWS (profile $profile)" "run: $(aws_login_command "$profile")"
   fi
 
   if [[ -n "$target_name" ]]; then

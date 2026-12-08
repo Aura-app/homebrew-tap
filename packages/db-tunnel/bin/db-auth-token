@@ -93,8 +93,14 @@ ensure_aws_login() {
     return
   fi
 
-  echo "AWS sign-in is not set up on this computer, or your access key is no longer valid." >&2
-  echo "Run 'aws configure' and enter the access key you were given (region: eu-west-1)." >&2
+  local login="aws login"
+  [[ "$profile" == "default" ]] || login="aws login --profile $profile"
+  if [[ -n "$(aws configure get login_session --profile "$profile" 2>/dev/null)" ]]; then
+    echo "Your AWS sign-in has expired. Run '$login' in a terminal, then try again." >&2
+  else
+    echo "You are not signed in to AWS on this computer." >&2
+    echo "Run '$login' and sign in with your AWS console user name and password (region: eu-west-1)." >&2
+  fi
   exit 1
 }
 

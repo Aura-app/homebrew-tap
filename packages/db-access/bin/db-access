@@ -9,7 +9,10 @@ SCRIPT_DIR="$(
 )"
 
 ACCESS_LEVELS="readonly readwrite admin"
-POLICY_PREFIX="db-tunnel-"
+POLICY_NAME="db-tunnel"
+# Per-environment policies written by db-access 0.4 and earlier; add and remove fold them into POLICY_NAME.
+OLD_POLICY_PREFIX="db-tunnel-"
+INLINE_POLICY_LIMIT=2048
 PORT_FORWARD_DOCUMENT="AWS-StartPortForwardingSessionToRemoteHost"
 
 STATE_DIR=""
@@ -31,17 +34,23 @@ Usage:
   db-access view <iam-user> [--env ENV]
   db-access diagnose <iam-user> [--env ENV]
   db-access add <iam-user> --env ENV[,ENV...] [--access LEVEL]
-                [--create-iam-user] [--new-access-key] [--yes]
+                [--create-iam-user] [--console-password] [--yes]
   db-access remove <iam-user> --env ENV[,ENV...] [--yes]
 
 Grants and inspects access for the db-tunnel helper. Access in one environment
-is two things, and both are managed here:
+is three things, and all are managed here:
 
-  AWS   inline IAM policy ${POLICY_PREFIX}<env> on the user, allowing a port
-        forward through that environment's tunnel host and rds-db:connect to
-        its IAM-auth RDS Proxy as the user's database role.
+  AWS   the user's inline IAM policy ${POLICY_NAME}, which lists every
+        environment they have: a port forward through each one's tunnel host
+        and rds-db:connect to its IAM-auth RDS Proxy as their database role.
+  PROXY the RDS Proxy's own IAM role, which must allow rds-db:connect to the
+        database as that role too (end-to-end IAM auth). Without it they can
+        connect, but the first query fails with "PAM authentication failed".
   DB    a LOGIN role named after the IAM user in lowercase (the name db-tunnel
         uses by default), a member of rds_iam plus one access role.
+
+The CLI on their computer signs in with 'aws login' (their console password);
+diagnose checks that IAM allows it.
 
 Environments come from db-tunnels.json: every tunnel with a matching
 "<env>-writer" tunnel. Database changes go through "<env>-writer".
@@ -56,8 +65,12 @@ Options:
                       diagnose: all. Required for add/remove.
   --access LEVEL      Access level for add. Default: readonly
   --create-iam-user   add: create the IAM user if it does not exist.
-  --new-access-key    add: create an access key and print it once, for the
-                      person's "aws configure". Send it over a secure channel.
+  --console-password  add: give the user a temporary console password, printed
+                      once, that they must change when they first sign in. It
+                      is what they use for 'aws login'. Also attaches the AWS
+                      managed policies IAMUserChangePassword and
+                      SignInLocalDevelopmentAccess when IAM does not already
+                      allow those. A user who already has a password keeps it.
   --db-role ROLE      The person's database role, when it is not their IAM
                       user name in lowercase. They must then also set PGUSER,
                       since db-tunnel derives the role from the IAM name.
@@ -68,7 +81,7 @@ Options:
 
 Examples:
   db-access list --env production
-  db-access add jane --env production --create-iam-user --new-access-key
+  db-access add jane --env production --create-iam-user --console-password
   db-access diagnose jane
   db-access remove jane --env production,staging
 EOF
@@ -175,27 +188,67 @@ prepare() {
   ACCOUNT_ID="$(aws_env "$env" sts get-caller-identity --query Account --output text)" ||
     die "AWS credentials are not working (aws sts get-caller-identity failed)."
   load_iam_users
-  for env in $envs; do
-    proxy_resource_id "$env" >/dev/null
+  # Every environment, not just $envs: the combined policy can name any of them.
+  for env in $(all_envs); do
+    load_proxy "$env"
   done
 }
 
-# Writer tunnel hosts look like "<proxy-name>.proxy-<id>.<region>.rds.amazonaws.com".
-proxy_resource_id() {
-  local env="$1" cache="$STATE_DIR/$1.proxy" proxy_name arn
+# Caches, per environment, the proxy's resource id, its IAM role, its default
+# auth scheme and, for end-to-end IAM auth, the resource id of the database
+# behind it. Writer tunnel hosts look like
+# "<proxy-name>.proxy-<id>.<region>.rds.amazonaws.com".
+load_proxy() {
+  local env="$1" proxy_name details arn role_arn scheme targets cluster instance resource_id=""
 
-  if [[ ! -s "$cache" ]]; then
-    proxy_name="$(tunnel_field "$env-writer" host | cut -d. -f1)"
-    arn="$(aws_env "$env" rds describe-db-proxies --db-proxy-name "$proxy_name" \
-      --query 'DBProxies[0].DBProxyArn' --output text)" ||
-      die "Could not find RDS proxy '$proxy_name' for $env."
-    printf '%s\n' "${arn##*:}" > "$cache"
+  [[ -s "$STATE_DIR/$env.proxy" ]] && return
+  proxy_name="$(tunnel_field "$env-writer" host | cut -d. -f1)"
+  details="$(aws_env "$env" rds describe-db-proxies --db-proxy-name "$proxy_name" \
+    --query 'DBProxies[0].[DBProxyArn,RoleArn,DefaultAuthScheme]' --output text)" ||
+    die "Could not find RDS proxy '$proxy_name' for $env."
+  read -r arn role_arn scheme <<<"$details"
+
+  if [[ "$scheme" == "IAM_AUTH" ]]; then
+    targets="$(aws_env "$env" rds describe-db-proxy-targets --db-proxy-name "$proxy_name" \
+      --query 'Targets[].[Type,RdsResourceId]' --output text)" ||
+      die "Could not list the targets of RDS proxy '$proxy_name' for $env."
+    cluster="$(awk '$1 == "TRACKED_CLUSTER" { print $2; exit }' <<<"$targets")"
+    instance="$(awk '$1 == "RDS_INSTANCE" { print $2; exit }' <<<"$targets")"
+    if [[ -n "$cluster" ]]; then
+      resource_id="$(aws_env "$env" rds describe-db-clusters --db-cluster-identifier "$cluster" \
+        --query 'DBClusters[0].DbClusterResourceId' --output text)"
+    elif [[ -n "$instance" ]]; then
+      resource_id="$(aws_env "$env" rds describe-db-instances --db-instance-identifier "$instance" \
+        --query 'DBInstances[0].DbiResourceId' --output text)"
+    fi
+    [[ -n "$resource_id" && "$resource_id" != "None" ]] ||
+      die "Could not find the database behind RDS proxy '$proxy_name' for $env."
   fi
-  cat "$cache"
+
+  printf '%s\n' "$role_arn" > "$STATE_DIR/$env.proxy-role"
+  printf '%s\n' "$scheme" > "$STATE_DIR/$env.proxy-scheme"
+  printf '%s\n' "$resource_id" > "$STATE_DIR/$env.database"
+  printf '%s\n' "${arn##*:}" > "$STATE_DIR/$env.proxy"
 }
 
+proxy_resource_id() { load_proxy "$1"; cat "$STATE_DIR/$1.proxy"; }
+proxy_role_arn() { load_proxy "$1"; cat "$STATE_DIR/$1.proxy-role"; }
+proxy_role_name() { local arn; arn="$(proxy_role_arn "$1")"; printf '%s\n' "${arn##*/}"; }
+
+# End-to-end IAM auth: after a client signs in to the proxy, the proxy signs in
+# to the database with its own IAM role as the same database user. That role
+# then needs rds-db:connect for every person as well.
+proxy_uses_iam() { load_proxy "$1"; [[ "$(cat "$STATE_DIR/$1.proxy-scheme")" == "IAM_AUTH" ]]; }
+
+# rds-db:connect resource for the user on the proxy (what the person's policy allows).
 dbuser_arn() {
   printf 'arn:aws:rds-db:%s:%s:dbuser:%s/%s' "$(region_for "$1")" "$ACCOUNT_ID" "$(proxy_resource_id "$1")" "$2"
+}
+
+# rds-db:connect resource for the user on the database (what the proxy's role needs).
+database_dbuser_arn() {
+  load_proxy "$1"
+  printf 'arn:aws:rds-db:%s:%s:dbuser:%s/%s' "$(region_for "$1")" "$ACCOUNT_ID" "$(cat "$STATE_DIR/$1.database")" "$2"
 }
 
 instance_arn() {
@@ -246,47 +299,314 @@ db_role_for() {
   printf '%s\n' "$role"
 }
 
+# The user's one tunnel policy, covering every environment in $2 (one per line).
+# One policy rather than one per environment: IAM caps a user's inline policies
+# at 2048 characters in total, and three per-environment policies exceed that.
 tunnel_policy_document() {
-  local env="$1" role="$2"
+  local role="$1" envs="$2" env dbusers="" instances="" documents="" sessions=""
+
+  for env in $envs; do
+    dbusers="$dbusers$(dbuser_arn "$env" "$role")"$'\n'
+    instances="$instances$(instance_arn "$env")"$'\n'
+    documents="$documents$(document_arn "$env")"$'\n'
+    sessions="${sessions}arn:aws:ssm:$(region_for "$env"):$ACCOUNT_ID:session/\${aws:username}-*"$'\n'
+  done
 
   jq -n \
-    --arg dbuser "$(dbuser_arn "$env" "$role")" \
-    --arg instance "$(instance_arn "$env")" \
-    --arg document "$(document_arn "$env")" \
-    --arg sessions "arn:aws:ssm:$(region_for "$env"):$ACCOUNT_ID:session/\${aws:username}-*" \
-    '{
+    --arg dbusers "$dbusers" \
+    --arg instances "$instances" \
+    --arg documents "$documents" \
+    --arg sessions "$sessions" \
+    'def list: split("\n") | map(select(. != "")) | unique;
+    {
       Version: "2012-10-17",
       Statement: [
         {
           Sid: "ConnectAsOwnDatabaseRole",
           Effect: "Allow",
           Action: "rds-db:connect",
-          Resource: $dbuser
+          Resource: ($dbusers | list)
         },
         {
           Sid: "PortForwardThroughTunnelHost",
           Effect: "Allow",
           Action: "ssm:StartSession",
-          Resource: [$instance, $document],
+          Resource: (($instances | list) + ($documents | list)),
           Condition: { BoolIfExists: { "ssm:SessionDocumentAccessCheck": "true" } }
         },
         {
           Sid: "ManageOwnSessions",
           Effect: "Allow",
           Action: ["ssm:TerminateSession", "ssm:ResumeSession"],
-          Resource: $sessions
+          Resource: ($sessions | list)
         }
       ]
     }'
+}
+
+# Prints an inline policy's document, or nothing when the user does not have it.
+user_policy() {
+  aws iam get-user-policy --user-name "$1" --policy-name "$2" --output json --query PolicyDocument 2>/dev/null || true
+}
+
+# Size as IAM counts it against the inline limit (whitespace is not counted).
+policy_size() {
+  jq -c . | tr -d ' \t\r\n' | wc -c | tr -d ' '
+}
+
+# True when a policy document allows rds-db:connect to the environment's proxy.
+policy_has_env() {
+  local document="$1" env="$2"
+  jq -e --arg prefix "arn:aws:rds-db:$(region_for "$env"):$ACCOUNT_ID:dbuser:$(proxy_resource_id "$env")/" \
+    '[.Statement[] | .Resource | if type == "array" then .[] else . end
+      | select(type == "string" and startswith($prefix))] | length > 0' <<<"$document" >/dev/null
+}
+
+# Environments (in config order) the user's tunnel policies cover: the combined
+# policy plus any per-environment policies from older versions of db-access.
+granted_envs() {
+  local user="$1" document env
+  document="$(user_policy "$user" "$POLICY_NAME")"
+  for env in $(all_envs); do
+    if [[ -n "$document" ]] && policy_has_env "$document" "$env"; then
+      echo "$env"
+    elif [[ -n "$(user_policy "$user" "$OLD_POLICY_PREFIX$env")" ]]; then
+      echo "$env"
+    fi
+  done
+}
+
+# Lines of "name size" for the user's inline policies that db-access does not replace.
+other_inline_policies() {
+  local user="$1" name env replaced=" $POLICY_NAME "
+  for env in $(all_envs); do
+    replaced="$replaced$OLD_POLICY_PREFIX$env "
+  done
+  aws iam list-user-policies --user-name "$user" --output json --query PolicyNames | jq -r '.[]' |
+    while IFS= read -r name; do
+      [[ "$replaced" == *" $name "* ]] && continue
+      printf '%s %s\n' "$name" "$(user_policy "$user" "$name" | policy_size)"
+    done
+}
+
+# Dies, before anything changes, if the new policy would not fit the user's inline limit.
+check_policy_fits() {
+  local user="$1" document="$2" total others name size
+
+  total="$(policy_size <<<"$document")"
+  others="$(other_inline_policies "$user")"
+  while read -r name size; do
+    [[ -n "$name" ]] && total=$((total + size))
+  done <<<"$others"
+
+  if (( total > INLINE_POLICY_LIMIT )); then
+    {
+      echo "The IAM policies would not fit: IAM allows $INLINE_POLICY_LIMIT characters of inline policy per user, this needs $total."
+      echo "  $POLICY_NAME (new): $(policy_size <<<"$document")"
+      printf '%s\n' "$others" | sed '/^$/d; s/^\([^ ]*\) /  \1: /'
+      echo "Delete inline policies the user no longer needs (aws iam delete-user-policy), then try again."
+    } >&2
+    exit 1
+  fi
+}
+
+# Writes the combined policy for $3 (or deletes it when empty) and removes the
+# per-environment policies it replaces.
+write_tunnel_policy() {
+  local user="$1" role="$2" envs="$3" env
+
+  # Old policies go first so their characters are free for the combined one.
+  for env in $(all_envs); do
+    if aws iam delete-user-policy --user-name "$user" --policy-name "$OLD_POLICY_PREFIX$env" >/dev/null 2>&1; then
+      echo "deleted older IAM policy $OLD_POLICY_PREFIX$env (replaced by $POLICY_NAME)"
+    fi
+  done
+
+  if [[ -n "$envs" ]]; then
+    aws iam put-user-policy --user-name "$user" --policy-name "$POLICY_NAME" \
+      --policy-document "$(tunnel_policy_document "$role" "$envs")"
+    echo "IAM policy $POLICY_NAME written for: $(printf '%s' "$envs" | tr '\n' ' ')"
+  elif aws iam delete-user-policy --user-name "$user" --policy-name "$POLICY_NAME" >/dev/null 2>&1; then
+    echo "deleted IAM policy $POLICY_NAME"
+  fi
+}
+
+# Lines in $1 that are not in $2, keeping order.
+subtract_lines() {
+  local line
+  for line in $1; do
+    [[ $'\n'"$2"$'\n' == *$'\n'"$line"$'\n'* ]] || echo "$line"
+  done
+}
+
+# Environments in config order that appear in either list.
+union_envs() {
+  local env
+  for env in $(all_envs); do
+    [[ $'\n'"$1"$'\n'"$2"$'\n' == *$'\n'"$env"$'\n'* ]] && echo "$env"
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- RDS Proxy role
+
+MANAGED_POLICY_LIMIT=6144
+ROLE_INLINE_POLICY_LIMIT=10240
+
+managed_policy_document() {
+  local version
+  version="$(aws iam get-policy --policy-arn "$1" --query Policy.DefaultVersionId --output text)"
+  aws iam get-policy-version --policy-arn "$1" --version-id "$version" \
+    --query PolicyVersion.Document --output json
+}
+
+# True when the policy on stdin allows rds-db:connect to some user of the database $1.
+grants_database() {
+  jq -e --arg prefix "$1" '[.Statement[] | select(.Effect == "Allow")
+      | select([.Action] | flatten | any(. == "rds-db:connect"))
+      | [.Resource] | flatten | .[] | select(startswith($prefix))] | length > 0' >/dev/null
+}
+
+# The proxy role's policy that lists the database's users: "inline <name>" or
+# "managed <arn>". Dies when there is none, since db-access cannot know where
+# the list should live.
+proxy_policy_source() {
+  local env="$1" cache="$STATE_DIR/$1.proxy-policy" role prefix name arn
+
+  if [[ ! -s "$cache" ]]; then
+    role="$(proxy_role_name "$env")"
+    prefix="$(database_dbuser_arn "$env" "")"
+    for name in $(aws iam list-role-policies --role-name "$role" --output json --query PolicyNames | jq -r '.[]'); do
+      if aws iam get-role-policy --role-name "$role" --policy-name "$name" \
+        --query PolicyDocument --output json | grants_database "$prefix"; then
+        echo "inline $name" > "$cache"
+        break
+      fi
+    done
+    if [[ ! -s "$cache" ]]; then
+      for arn in $(aws iam list-attached-role-policies --role-name "$role" --output json \
+        --query 'AttachedPolicies[].PolicyArn' | jq -r '.[]'); do
+        [[ "$arn" == arn:aws:iam::aws:* ]] && continue
+        if managed_policy_document "$arn" | grants_database "$prefix"; then
+          echo "managed $arn" > "$cache"
+          break
+        fi
+      done
+    fi
+    [[ -s "$cache" ]] ||
+      die "$env: no policy on RDS proxy role $role lists users of the database (${prefix}…); cannot add or remove '$2'."
+  fi
+  cat "$cache"
+}
+
+proxy_policy_document() {
+  local env="$1" kind ref
+  read -r kind ref <<<"$(proxy_policy_source "$env" "$2")"
+  if [[ "$kind" == "inline" ]]; then
+    aws iam get-role-policy --role-name "$(proxy_role_name "$env")" --policy-name "$ref" \
+      --query PolicyDocument --output json
+  else
+    managed_policy_document "$ref"
+  fi
+}
+
+# The proxy policy from stdin with the user added ($3 = add) or removed ($3 = remove).
+# Adds to the statement that already lists the database's users.
+proxy_policy_with() {
+  local env="$1" role="$2" action="$3"
+  jq --arg arn "$(database_dbuser_arn "$env" "$role")" \
+    --arg prefix "$(database_dbuser_arn "$env" "")" \
+    --arg action "$action" '
+    def resources: [.Resource] | flatten;
+    def lists_arn: resources | any(. == $arn);
+    if $action == "add" then
+      if [.Statement[] | lists_arn] | any then .
+      else
+        (first(.Statement | to_entries[]
+          | select(.value.Effect == "Allow"
+                   and ([.value.Action] | flatten | any(. == "rds-db:connect"))
+                   and (.value | resources | any(startswith($prefix))))
+          | .key)) as $i
+        | .Statement[$i].Resource = ((.Statement[$i] | resources) + [$arn])
+      end
+    else
+      .Statement |= map(if lists_arn then .Resource = (resources | map(select(. != $arn))) else . end)
+      | .Statement |= map(select((.Resource | type) != "array" or (.Resource | length) > 0))
+    end'
+}
+
+# Dies, before anything changes, if the updated proxy policy is over IAM's size limit.
+check_proxy_policy_fits() {
+  local env="$1" role="$2" document="$3" kind ref size limit name
+
+  read -r kind ref <<<"$(proxy_policy_source "$env" "$role")"
+  size="$(policy_size <<<"$document")"
+  if [[ "$kind" == "managed" ]]; then
+    limit="$MANAGED_POLICY_LIMIT"
+  else
+    limit="$ROLE_INLINE_POLICY_LIMIT"
+    for name in $(aws iam list-role-policies --role-name "$(proxy_role_name "$env")" --output json \
+      --query PolicyNames | jq -r '.[]'); do
+      [[ "$name" == "$ref" ]] && continue
+      size=$((size + $(aws iam get-role-policy --role-name "$(proxy_role_name "$env")" \
+        --policy-name "$name" --query PolicyDocument --output json | policy_size)))
+    done
+  fi
+  if (( size > limit )); then
+    die "$env: RDS proxy role $(proxy_role_name "$env") would need $size characters of policy (IAM allows $limit in $ref). Trim users who no longer need access from it, then try again."
+  fi
+}
+
+write_proxy_policy() {
+  local env="$1" role="$2" document="$3" kind ref oldest
+
+  read -r kind ref <<<"$(proxy_policy_source "$env" "$role")"
+  if [[ "$kind" == "inline" ]]; then
+    aws iam put-role-policy --role-name "$(proxy_role_name "$env")" --policy-name "$ref" \
+      --policy-document "$document"
+    return
+  fi
+
+  # A managed policy keeps at most 5 versions; make room by deleting the oldest old one.
+  if (( $(aws iam list-policy-versions --policy-arn "$ref" --output json --query 'length(Versions)') >= 5 )); then
+    oldest="$(aws iam list-policy-versions --policy-arn "$ref" --output json \
+      --query 'Versions[?!IsDefaultVersion]' | jq -r 'sort_by(.CreateDate) | .[0].VersionId')"
+    aws iam delete-policy-version --policy-arn "$ref" --version-id "$oldest"
+  fi
+  aws iam create-policy-version --policy-arn "$ref" --policy-document "$document" --set-as-default >/dev/null
+}
+
+# Adds or removes the user in the proxy role's policy, when the proxy uses
+# end-to-end IAM auth. Prints a line when something changed.
+update_proxy_policy() {
+  local env="$1" role="$2" action="$3" current updated
+
+  proxy_uses_iam "$env" || return 0
+  current="$(proxy_policy_document "$env" "$role")"
+  updated="$(proxy_policy_with "$env" "$role" "$action" <<<"$current")"
+  [[ "$(jq -S . <<<"$current")" == "$(jq -S . <<<"$updated")" ]] && return 0
+
+  write_proxy_policy "$env" "$role" "$updated"
+  if [[ "$action" == "add" ]]; then
+    echo "$env: RDS proxy role $(proxy_role_name "$env") can log in to the database as '$role'"
+  else
+    echo "$env: RDS proxy role $(proxy_role_name "$env") no longer logs in to the database as '$role'"
+  fi
 }
 
 # Prints allowed / implicitDeny / explicitDeny.
 simulate() {
   local user="$1" action="$2" resource="$3"
   shift 3
+  simulate_principal "arn:aws:iam::$ACCOUNT_ID:user/$user" "$action" "$resource" "$@"
+}
+
+simulate_principal() {
+  local principal="$1" action="$2" resource="$3"
+  shift 3
 
   aws iam simulate-principal-policy \
-    --policy-source-arn "arn:aws:iam::$ACCOUNT_ID:user/$user" \
+    --policy-source-arn "$principal" \
     --action-names "$action" \
     --resource-arns "$resource" \
     "$@" \
@@ -313,7 +633,7 @@ user_access_policies() {
   {
     aws iam list-user-policies --user-name "$user" --output json --query PolicyNames | jq -r '.[]'
     aws iam list-attached-user-policies --user-name "$user" --output json --query 'AttachedPolicies[].PolicyName' | jq -r '.[]'
-  } | grep -E "^(${POLICY_PREFIX}|rds-iam-proxy-connect|.*-(rds|ssm)-)" || true
+  } | grep -E "^(${POLICY_NAME}|rds-iam-proxy-connect|.*-(rds|ssm)-)" || true
 }
 
 legacy_policy_for_env() {
@@ -447,15 +767,17 @@ check_env() {
   echo "== $env"
   NEEDS_ADD="false"
 
-  if aws iam get-user-policy --user-name "$user" --policy-name "$POLICY_PREFIX$env" >/dev/null 2>&1; then
-    policy="$(aws iam get-user-policy --user-name "$user" --policy-name "$POLICY_PREFIX$env" --output json --query PolicyDocument)"
-    if [[ "$(jq -S . <<<"$policy")" == "$(tunnel_policy_document "$env" "$role" | jq -S .)" ]]; then
-      ok "IAM policy $POLICY_PREFIX$env is current"
+  policy="$(user_policy "$user" "$POLICY_NAME")"
+  if [[ -n "$policy" ]] && policy_has_env "$policy" "$env"; then
+    if [[ "$(jq -S . <<<"$policy")" == "$(tunnel_policy_document "$role" "$(granted_envs "$user")" | jq -S .)" ]]; then
+      ok "IAM policy $POLICY_NAME covers $env and is current"
     else
-      needs_add "IAM policy $POLICY_PREFIX$env differs from what db-access would write"
+      needs_add "IAM policy $POLICY_NAME covers $env but differs from what db-access would write"
     fi
+  elif [[ -n "$(user_policy "$user" "$OLD_POLICY_PREFIX$env")" ]]; then
+    needs_add "older per-environment IAM policy $OLD_POLICY_PREFIX$env (add merges it into $POLICY_NAME)"
   else
-    note "no $POLICY_PREFIX$env policy (access may come from groups or older policies)"
+    note "IAM policy $POLICY_NAME does not cover $env (access may come from groups or older policies)"
   fi
 
   if [[ "$deep" == "true" ]]; then
@@ -483,6 +805,15 @@ check_env() {
     fi
   fi
 
+  if proxy_uses_iam "$env"; then
+    decision="$(simulate_principal "$(proxy_role_arn "$env")" rds-db:connect "$(database_dbuser_arn "$env" "$role")")"
+    if [[ "$decision" == "allowed" ]]; then
+      ok "the RDS proxy can log in to the database as '$role'"
+    else
+      needs_add "RDS proxy role $(proxy_role_name "$env") cannot log in to the database as '$role' ($decision): they can connect, but the first query fails with \"PAM authentication failed\""
+    fi
+  fi
+
   state="$(db_role_state "$env" "$role")"
   if [[ -z "$state" ]]; then
     needs_add "database role '$role' does not exist"
@@ -498,24 +829,74 @@ check_env() {
   fi
 }
 
+# Prints allowed, or the first decision that is not, for the two actions 'aws login' uses.
+can_aws_login() {
+  local user="$1" action decision
+  local client="arn:aws:signin:$(region_for "$(all_envs | head -n 1)"):$ACCOUNT_ID:oauth2/public-client/localhost"
+
+  for action in signin:AuthorizeOAuth2Access signin:CreateOAuth2Token; do
+    decision="$(simulate "$user" "$action" "$client")"
+    if [[ "$decision" != "allowed" ]]; then
+      printf '%s\n' "$decision"
+      return
+    fi
+  done
+  echo allowed
+}
+
+has_console_password() {
+  aws iam get-login-profile --user-name "$1" >/dev/null 2>&1
+}
+
+# Prints COUNT random characters from the tr character set SET. Reads a fixed
+# amount of randomness, so no pipe is cut short under pipefail.
+random_chars() {
+  head -c 4096 /dev/urandom | LC_ALL=C tr -dc "$1" | cut -c "1-$2"
+}
+
+# A random password that meets IAM's strictest password-policy character rules.
+temporary_password() {
+  printf '%s%s%s%s%s\n' "$(random_chars A-Z 1)" "$(random_chars a-z 1)" "$(random_chars 0-9 1)" \
+    "$(random_chars '!@#%^*_+=' 1)" "$(random_chars A-Za-z0-9 20)"
+}
+
+# True when the user is new, or IAM does not allow the action on the resource.
+needs_policy_for() {
+  local user="$1" new_user="$2" action="$3" resource="$4"
+  [[ "$new_user" == "true" ]] || [[ "$(simulate "$user" "$action" "$resource")" != "allowed" ]]
+}
+
 check_identity() {
-  local user="$1" role="$2" keys key_id last_used
+  local user="$1" role="$2" keys key_id last_used decision
 
   echo "== AWS identity"
   ok "IAM user $user → database role '$role'"
 
   keys="$(aws iam list-access-keys --user-name "$user" --output json \
     --query 'AccessKeyMetadata[?Status==`Active`].[AccessKeyId,CreateDate]' | jq -r '.[] | @tsv')"
-  if [[ -z "$keys" ]]; then
-    bad "no active access key, so the AWS CLI on their computer cannot sign in"
-    printf '  → fix with: db-access add %s --env <env> --new-access-key\n' "$user"
+
+  # 'aws login' signs the CLI in with the user's console password.
+  if aws iam get-login-profile --user-name "$user" >/dev/null 2>&1; then
+    decision="$(can_aws_login "$user")"
+    if [[ "$decision" == "allowed" ]]; then
+      ok "can sign the AWS CLI in with 'aws login'"
+    else
+      bad "has a console password, but IAM does not allow 'aws login' ($decision)"
+      echo "  → fix with: attach the AWS managed policy SignInLocalDevelopmentAccess (directly or through a group)"
+    fi
+  elif [[ -z "$keys" ]]; then
+    bad "no console password and no access key, so the AWS CLI on their computer cannot sign in"
+    printf "  → fix with: db-access add %s --env <env> --console-password\n" "$user"
   else
-    while IFS=$'\t' read -r key_id _; do
-      last_used="$(aws iam get-access-key-last-used --access-key-id "$key_id" --output text \
-        --query 'AccessKeyLastUsed.LastUsedDate' 2>/dev/null || echo unknown)"
-      ok "active access key $key_id (last used: ${last_used/None/never})"
-    done <<<"$keys"
+    note "no console password, so they cannot use 'aws login' yet"
   fi
+
+  while IFS=$'\t' read -r key_id _; do
+    [[ -n "$key_id" ]] || continue
+    last_used="$(aws iam get-access-key-last-used --access-key-id "$key_id" --output text \
+      --query 'AccessKeyLastUsed.LastUsedDate' 2>/dev/null || echo unknown)"
+    note "active access key $key_id (last used: ${last_used/None/never}); static keys are being replaced by 'aws login'"
+  done <<<"$keys"
 
   local policies
   policies="$(user_access_policies "$user" | tr '\n' ' ')"
@@ -582,8 +963,9 @@ SQL
 }
 
 cmd_add() {
-  local requested="$1" envs="$2" access="$3" create_user="$4" new_key="$5"
-  local user role access_role env key
+  local requested="$1" envs="$2" access="$3" create_user="$4" console_password="$5"
+  local user role access_role env policy policy_envs="" new_user="false" password=""
+  local set_password="false" attach_policies=""
 
   prepare "$envs"
   access_role="$(access_role_for "$access")"
@@ -594,11 +976,46 @@ cmd_add() {
   if [[ -z "$user" ]]; then
     [[ "$create_user" == "true" ]] || die "No IAM user named '$requested'. Pass --create-iam-user to create it."
     user="$requested"
-    echo "  - create IAM user $user (no console password)"
+    new_user="true"
+    if [[ "$console_password" == "true" ]]; then
+      echo "  - create IAM user $user"
+    else
+      echo "  - create IAM user $user (no console password, so no 'aws login' until it has one)"
+    fi
+  else
+    policy_envs="$(granted_envs "$user")"
   fi
-  [[ "$new_key" == "true" ]] && echo "  - create a new access key for $user and print it once"
+  policy_envs="$(union_envs "$policy_envs" "$envs")"
+  if [[ -n "$(resolve_iam_user "$user")" ]]; then
+    check_policy_fits "$user" "$(tunnel_policy_document "$role" "$policy_envs")"
+  fi
+  if [[ "$console_password" == "true" ]]; then
+    if [[ "$new_user" == "false" ]] && has_console_password "$user"; then
+      echo "  - keep $user's existing console password (reset it in the IAM console if they have forgotten it)"
+    else
+      set_password="true"
+      echo "  - give $user a temporary console password, to change at first sign-in, and print it once"
+    fi
+    if needs_policy_for "$user" "$new_user" iam:ChangePassword "arn:aws:iam::$ACCOUNT_ID:user/$user"; then
+      attach_policies="IAMUserChangePassword"
+    fi
+    if [[ "$new_user" == "true" ]] || [[ "$(can_aws_login "$user")" != "allowed" ]]; then
+      attach_policies="$attach_policies SignInLocalDevelopmentAccess"
+    fi
+    for policy in $attach_policies; do
+      echo "  - attach AWS managed policy $policy"
+    done
+  fi
+  echo "  - put IAM policy $POLICY_NAME covering: $(printf '%s' "$policy_envs" | tr '\n' ' ') (replaces any $OLD_POLICY_PREFIX<env> policies)"
   for env in $envs; do
-    echo "  - $env: put IAM policy $POLICY_PREFIX$env; database role '$role' with LOGIN, rds_iam, $access_role"
+    echo "  - $env: database role '$role' with LOGIN, rds_iam, $access_role"
+    if proxy_uses_iam "$env"; then
+      # Run directly (not inside $(...)) so a missing policy stops the plan.
+      proxy_policy_source "$env" "$role" >/dev/null
+      check_proxy_policy_fits "$env" "$role" \
+        "$(proxy_policy_document "$env" "$role" | proxy_policy_with "$env" "$role" add)"
+      echo "    and RDS proxy role $(proxy_role_name "$env") allowed to log in to the database as '$role'"
+    fi
   done
   confirm "Apply?"
 
@@ -608,10 +1025,20 @@ cmd_add() {
     echo "Created IAM user $user"
   fi
 
+  for policy in $attach_policies; do
+    aws iam attach-user-policy --user-name "$user" --policy-arn "arn:aws:iam::aws:policy/$policy"
+    echo "Attached $policy to $user"
+  done
+  if [[ "$set_password" == "true" ]]; then
+    password="$(temporary_password)"
+    aws iam create-login-profile --user-name "$user" --password "$password" --password-reset-required >/dev/null ||
+      die "Could not set a console password for $user; check the account's password policy."
+    echo "Set a temporary console password for $user"
+  fi
+
+  write_tunnel_policy "$user" "$role" "$policy_envs"
+
   for env in $envs; do
-    aws iam put-user-policy --user-name "$user" --policy-name "$POLICY_PREFIX$env" \
-      --policy-document "$(tunnel_policy_document "$env" "$role")"
-    echo "$env: IAM policy $POLICY_PREFIX$env written"
     grant_sql | admin_psql "$env" -1 -v role="$role" -v access_role="$access_role" >/dev/null ||
       die "$env: database change failed. Your role '$ADMIN_DB_USER' needs CREATEROLE (or rds_superuser); see --admin-user."
     # Read back rather than trust the grants: REVOKE semantics changed in Postgres 16.
@@ -619,45 +1046,62 @@ cmd_add() {
       die "$env: database role '$role' is not as expected after the change: $(db_role_state "$env" "$role")"
     fi
     echo "$env: database role '$role' can log in with $access_role"
+    update_proxy_policy "$env" "$role" add
   done
-
-  if [[ "$new_key" == "true" ]]; then
-    key="$(aws iam create-access-key --user-name "$user" --output json --query AccessKey)"
-    cat <<EOF
-
-Access key for $user (shown once; send it over a secure channel, never by email or Slack):
-
-  AWS Access Key ID:     $(jq -r .AccessKeyId <<<"$key")
-  AWS Secret Access Key: $(jq -r .SecretAccessKey <<<"$key")
-  Default region name:   $(region_for "$(printf '%s\n' "$envs" | head -n 1)")
-EOF
-  fi
 
   echo
   echo "Done. Their database username is: $role"
+
+  if [[ -n "$password" ]]; then
+    cat <<EOF
+
+Sign-in details for $user (password shown once; send it over a secure channel,
+never by email or Slack). They sign in with 'aws login', choosing "IAM user",
+and must choose a new password the first time:
+
+  Account ID: $ACCOUNT_ID
+  User name:  $user
+  Password:   $password
+EOF
+  fi
 }
 
 cmd_remove() {
-  local requested="$1" envs="$2" user role env policy state
+  local requested="$1" envs="$2" user role env state policy_envs=""
 
   prepare "$envs"
   user="$(resolve_iam_user "$requested")"
   role="$(db_role_for "${user:-$requested}")"
+  if [[ -n "$user" ]]; then
+    policy_envs="$(subtract_lines "$(granted_envs "$user")" "$envs")"
+  fi
 
   echo "Plan:"
+  if [[ -n "$user" ]]; then
+    if [[ -n "$policy_envs" ]]; then
+      echo "  - put IAM policy $POLICY_NAME covering: $(printf '%s' "$policy_envs" | tr '\n' ' ')"
+    else
+      echo "  - delete IAM policy $POLICY_NAME"
+    fi
+  fi
   for env in $envs; do
-    echo "  - $env: delete IAM policies $POLICY_PREFIX$env and $(legacy_policy_for_env "$env") if present;"
+    echo "  - $env: delete IAM policy $(legacy_policy_for_env "$env") if present;"
     echo "    database role '$role' → NOLOGIN, revoke rds_iam and cap_*, end open sessions"
+    if proxy_uses_iam "$env"; then
+      proxy_policy_source "$env" "$role" >/dev/null
+      echo "    RDS proxy role $(proxy_role_name "$env") no longer allowed to log in as '$role'"
+    fi
   done
   confirm "Apply?"
 
+  if [[ -n "$user" ]]; then
+    write_tunnel_policy "$user" "$role" "$policy_envs"
+  fi
+
   for env in $envs; do
-    if [[ -n "$user" ]]; then
-      for policy in "$POLICY_PREFIX$env" "$(legacy_policy_for_env "$env")"; do
-        if aws iam delete-user-policy --user-name "$user" --policy-name "$policy" >/dev/null 2>&1; then
-          echo "$env: deleted IAM policy $policy"
-        fi
-      done
+    if [[ -n "$user" ]] && aws iam delete-user-policy --user-name "$user" \
+      --policy-name "$(legacy_policy_for_env "$env")" >/dev/null 2>&1; then
+      echo "$env: deleted IAM policy $(legacy_policy_for_env "$env")"
     fi
     revoke_sql | admin_psql "$env" -1 -A -t -v role="$role" | sed "s/^/$env: sessions ended: /"
     state="$(db_role_state "$env" "$role")"
@@ -665,6 +1109,7 @@ cmd_remove() {
       die "$env: database role '$role' is not as expected after the change: $state"
     fi
     echo "$env: database role '$role' disabled"
+    update_proxy_policy "$env" "$role" remove
 
     if [[ -n "$user" ]] && [[ "$(simulate "$user" rds-db:connect "$(dbuser_arn "$env" "$role")")" == "allowed" ]]; then
       echo "$env: WARNING: IAM still allows rds-db:connect as '$role' through another policy or group:" >&2
@@ -674,7 +1119,7 @@ cmd_remove() {
 }
 
 main() {
-  local command="${1:-}" target="" envs="" access="readonly" create_user="false" new_key="false"
+  local command="${1:-}" target="" envs="" access="readonly" create_user="false" console_password="false"
 
   case "$command" in
     "" | -h | --help | help) usage; exit 0 ;;
@@ -694,7 +1139,7 @@ main() {
       --admin-user) [[ $# -ge 2 ]] || die "Missing value for --admin-user."; ADMIN_DB_USER="$2"; shift 2 ;;
       --db-role) [[ $# -ge 2 ]] || die "Missing value for --db-role."; DB_ROLE_OVERRIDE="$2"; shift 2 ;;
       --create-iam-user) create_user="true"; shift ;;
-      --new-access-key) new_key="true"; shift ;;
+      --console-password) console_password="true"; shift ;;
       --yes | -y) ASSUME_YES="true"; shift ;;
       -h | --help) usage; exit 0 ;;
       *) die "Unknown argument: $1" ;;
@@ -729,7 +1174,7 @@ main() {
     list) cmd_list "$envs" ;;
     view) cmd_view "$target" "$envs" false ;;
     diagnose) cmd_view "$target" "$envs" true ;;
-    add) cmd_add "$target" "$envs" "$access" "$create_user" "$new_key" ;;
+    add) cmd_add "$target" "$envs" "$access" "$create_user" "$console_password" ;;
     remove) cmd_remove "$target" "$envs" ;;
     *) die "Unknown command: $command. See: db-access --help" ;;
   esac

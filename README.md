@@ -17,14 +17,17 @@ admin grants it with `db-access`, below).
 
    This also installs the AWS CLI.
 
-2. **Configure AWS** with your IAM user's access key, in the `default`
-   profile (skip this if `aws sts get-caller-identity` already works):
+2. **Sign in to AWS** with your IAM user's console user name and password,
+   in the `default` profile (skip this if `aws sts get-caller-identity`
+   already works):
 
    ```sh
-   aws configure
+   aws login
    ```
 
-   Use region `eu-west-1`.
+   This opens your browser to sign in. Choose region `eu-west-1` if asked.
+   The sign-in does not last forever; when it expires, `db-tunnel` tells you
+   and runs `aws login` again.
 
 3. **Check the setup:**
 
@@ -178,13 +181,30 @@ credentials:
 ```sh
 packages/db-access/bin/db-access list
 packages/db-access/bin/db-access diagnose jane --env production
-packages/db-access/bin/db-access add jane --env production --create-iam-user --new-access-key
+packages/db-access/bin/db-access add jane --env production --create-iam-user --console-password
 packages/db-access/bin/db-access remove jane --env dev,staging,production
 ```
 
-For each environment it manages the user's `db-tunnel-<env>` IAM policy and
-their database role (a LOGIN role named after the IAM user in lowercase,
-in `rds_iam` plus `cap_readonly`, `cap_readwrite` or `cap_admin`). See
+It manages the user's `db-tunnel` IAM policy, one inline policy listing every
+environment they can tunnel to (IAM caps a user's inline policies at 2048
+characters in total, so there is not room for one per environment), and in
+each environment their database role (a LOGIN role named after the IAM user in lowercase,
+in `rds_iam` plus `cap_readonly`, `cap_readwrite` or `cap_admin`).
+
+The RDS Proxies use end-to-end IAM authentication: after a person signs in to
+the proxy, the proxy signs in to the database with its own IAM role as the same
+database user. `db-access` therefore also adds the person to, or removes them
+from, the list of users in that proxy role's policy. Without that entry the
+connection opens, but the first query fails with "PAM authentication failed"
+(Valentina Studio reports "SSL connection has been closed unexpectedly").
+
+People sign the AWS CLI in with `aws login` and their console password.
+`add --console-password` gives a user without one a temporary password, which
+it prints once and they must change when they first sign in. It also attaches
+the AWS managed policies `IAMUserChangePassword` and
+`SignInLocalDevelopmentAccess` if IAM does not already allow those actions.
+`diagnose` checks that the person can use `aws login`; an access key is only
+reported, not required. See
 `db-access --help` for the options.
 
 ## Layout
@@ -297,9 +317,13 @@ and `jq` print Windows line endings, which corrupt the IAM token.
 6. **Configure AWS and check the setup**, as for macOS:
 
    ```sh
-   aws configure    # default profile, region eu-west-1
+   aws login --remote    # default profile, region eu-west-1
    db-tunnel doctor
    ```
+
+   `--remote` does not need a browser inside WSL: it prints a link to open in
+   your Windows browser, then asks you to paste back the code shown after you
+   sign in.
 
 **Updating:** `git -C ~/homebrew-tap pull`.
 
