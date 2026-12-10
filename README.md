@@ -172,6 +172,64 @@ The hook runs `db-auth-token` for the bookmark's user and sets
 applications do not necessarily inherit your shell's `PATH`. The hook source
 is `packages/db-tunnel/share/valentina-pre-connect.py`.
 
+### Connecting With pgAdmin
+
+The pgAdmin 4 desktop app (version 8 or later) can run a command to get the
+password each time it connects. Pointing that command at `db-auth-token`
+means pgAdmin always signs in with a fresh IAM token. Register one server
+per tunnel; the steps below use `dev`.
+
+1. **Get the connection details and the password command.** In a terminal:
+
+   ```sh
+   db-tunnel list
+   db-auth-token dev --print-user
+   echo "env PATH=$(brew --prefix)/bin:/usr/bin:/bin $(brew --prefix)/bin/db-auth-token dev --db-user %USERNAME%"
+   ```
+
+   `db-tunnel list` shows the tunnel's local port and database,
+   `--print-user` shows your database user, and the last line prints the
+   password command. It uses full paths because apps started from the Dock
+   or Finder do not get your terminal's `PATH`, so they would not find
+   `db-auth-token`, `aws` or `jq`.
+
+2. **Open the Register Server dialog.** In pgAdmin, right-click **Servers**
+   in the Object Explorer and choose **Register > Server…**.
+
+3. **Fill in the tabs:**
+
+   | Tab | Field | Value |
+   | --- | --- | --- |
+   | General | Name | `Aura dev` |
+   | General | Connect now? | Off (the tunnel may not be open yet) |
+   | Connection | Host name/address | `127.0.0.1` |
+   | Connection | Port | The tunnel's local port, e.g. `15432` |
+   | Connection | Maintenance database | The tunnel's database, e.g. `devtest` |
+   | Connection | Username | Your database user |
+   | Connection | Password | Leave empty |
+   | Connection | Save password? | Off |
+   | Parameters | SSL mode | `require` |
+   | Advanced | Password exec command | The command from step 1 |
+   | Advanced | Password exec expiration | `600` |
+
+   pgAdmin replaces `%USERNAME%` with the Username field. The expiration is
+   in seconds: IAM tokens last 15 minutes, so 600 makes pgAdmin fetch a
+   new one before the old one runs out. Leave Kerberos, the SSH Tunnel tab
+   and the other fields at their defaults; `db-tunnel` provides the tunnel.
+
+4. **Save**, then connect: start the tunnel in a terminal and leave it
+   running, and open the server in pgAdmin.
+
+   ```sh
+   db-tunnel open dev
+   ```
+
+If the connection fails with an authentication error, run
+`db-auth-token dev` in a terminal. If your AWS sign-in has expired, it tells
+you to run `aws login`; pgAdmin cannot do that sign-in for you. Password exec
+command is a desktop-mode setting, so this does not work with pgAdmin
+running as a web server.
+
 ## Managing Access
 
 `db-access` is the admin tool for granting database access through the
