@@ -189,9 +189,11 @@ per tunnel; the steps below use `dev`.
 
    `db-tunnel list` shows the tunnel's local port and database,
    `--print-user` shows your database user, and the last line prints the
-   password command. It uses full paths because apps started from the Dock
-   or Finder do not get your terminal's `PATH`, so they would not find
-   `db-auth-token`, `aws` or `jq`.
+   password command. Copy that line exactly as printed, including
+   `%USERNAME%`: do not replace it with your user name. pgAdmin fills it in
+   from the Username field each time it runs the command. The command uses
+   full paths because apps started from the Dock or Finder do not get your
+   terminal's `PATH`, so they would not find `db-auth-token`, `aws` or `jq`.
 
 2. **Open the Register Server dialog.** In pgAdmin, right-click **Servers**
    in the Object Explorer and choose **Register > Server…**.
@@ -212,8 +214,7 @@ per tunnel; the steps below use `dev`.
    | Advanced | Password exec command | The command from step 1 |
    | Advanced | Password exec expiration | `600` |
 
-   pgAdmin replaces `%USERNAME%` with the Username field. The expiration is
-   in seconds: IAM tokens last 15 minutes, so 600 makes pgAdmin fetch a
+   The expiration is in seconds: IAM tokens last 15 minutes, so 600 makes pgAdmin fetch a
    new one before the old one runs out. Leave Kerberos, the SSH Tunnel tab
    and the other fields at their defaults; `db-tunnel` provides the tunnel.
 
